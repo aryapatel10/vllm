@@ -100,13 +100,22 @@ def replay_tokens(
     token_ids = generation["generation_token_ids"]
 
     # The recorded token IDs come from the Rust tokenizer; the runner must load the
-    # same vocabulary for the grammar to mean the same thing.
-    encoded = tokenizer.encode(generation["completion"], add_special_tokens=False)
-    if encoded != token_ids[:-1]:
-        raise AssertionError(
-            "tokenizer mismatch: the completion encodes to "
-            f"{encoded}, but the generation records {token_ids[:-1]}"
-        )
+    # same vocabulary for the grammar to mean the same thing. Token IDs that spell
+    # special tokens in ordinary tokens are not the completion's encoding, but
+    # still decode to it.
+    if generation.get("spelled"):
+        decoded = tokenizer.decode(token_ids[:-1])
+        if decoded != generation["completion"]:
+            raise AssertionError(
+                f"tokenizer mismatch: the spelled token IDs decode to {decoded!r}"
+            )
+    else:
+        encoded = tokenizer.encode(generation["completion"], add_special_tokens=False)
+        if encoded != token_ids[:-1]:
+            raise AssertionError(
+                "tokenizer mismatch: the completion encodes to "
+                f"{encoded}, but the generation records {token_ids[:-1]}"
+            )
 
     if grammar["coverage"] != "from_token_zero":
         return None

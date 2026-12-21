@@ -175,6 +175,12 @@ enum ToolCallMixVariant {
     /// `auto` with a JSON schema, answered with schema-valid content and then
     /// tool calls: the content is a preamble, which the schema governs.
     AutoSchemaContentThenCalls,
+    /// `auto` with a JSON schema on a route that labels commentary, answered
+    /// with commentary and then tool calls.
+    AutoSchemaCommentaryCalls,
+    /// `none` with a JSON schema on a route that labels commentary, answered
+    /// with commentary and then schema-valid content.
+    NoneSchemaCommentaryContent,
 }
 
 /// The content of the `auto` variant, which no schema variant may write next
@@ -191,6 +197,19 @@ impl ToolCallMixVariant {
         Self::AutoSchemaContent,
         Self::AutoSchemaCalls,
     ];
+    /// Every schema variant, with those that replay generations their grammar
+    /// must reject and those on a route that labels commentary, for formats
+    /// whose message header names it.
+    const WITH_SCHEMA_AND_COMMENTARY: &[Self] = &[
+        Self::NoneSchema,
+        Self::AutoSchemaContent,
+        Self::AutoSchemaCalls,
+        Self::AutoSchemaSingleCall,
+        Self::RequiredSchema,
+        Self::AutoSchemaContentThenCalls,
+        Self::AutoSchemaCommentaryCalls,
+        Self::NoneSchemaCommentaryContent,
+    ];
 
     fn tool_choice(self) -> ChatToolChoice {
         match self {
@@ -198,13 +217,21 @@ impl ToolCallMixVariant {
             | Self::AutoSchemaContent
             | Self::AutoSchemaCalls
             | Self::AutoSchemaSingleCall
-            | Self::AutoSchemaContentThenCalls => ChatToolChoice::Auto,
+            | Self::AutoSchemaContentThenCalls
+            | Self::AutoSchemaCommentaryCalls => ChatToolChoice::Auto,
             Self::Required | Self::RequiredSchema => ChatToolChoice::Required,
             Self::Named => ChatToolChoice::Function {
                 name: "get_weather".to_string(),
             },
-            Self::NoneSchema => ChatToolChoice::None,
+            Self::NoneSchema | Self::NoneSchemaCommentaryContent => ChatToolChoice::None,
         }
+    }
+
+    fn label_commentary(self) -> bool {
+        matches!(
+            self,
+            Self::AutoSchemaCommentaryCalls | Self::NoneSchemaCommentaryContent
+        )
     }
 
     fn parallel_tool_calls(self) -> bool {
@@ -221,14 +248,20 @@ impl ToolCallMixVariant {
         })
     }
 
-    /// The expected text content and number of tool calls.
-    fn expected(self) -> (Option<&'static str>, usize) {
+    /// The expected text content, with its phase, and number of tool calls.
+    fn expected(self) -> (Vec<(&'static str, Option<Phase>)>, usize) {
+        let commentary = (CONTENT, Some(Phase::Commentary));
         match self {
-            Self::Auto => (Some(CONTENT), 2),
-            Self::Required | Self::AutoSchemaCalls | Self::RequiredSchema => (None, 2),
-            Self::Named | Self::AutoSchemaSingleCall => (None, 1),
-            Self::NoneSchema | Self::AutoSchemaContent => (Some(SCHEMA_CONTENT), 0),
-            Self::AutoSchemaContentThenCalls => (Some(SCHEMA_CONTENT), 2),
+            Self::Auto => (vec![(CONTENT, None)], 2),
+            Self::Required | Self::AutoSchemaCalls | Self::RequiredSchema => (vec![], 2),
+            Self::Named | Self::AutoSchemaSingleCall => (vec![], 1),
+            Self::NoneSchema | Self::AutoSchemaContent => (vec![(SCHEMA_CONTENT, None)], 0),
+            Self::AutoSchemaCommentaryCalls => (vec![commentary], 2),
+            Self::NoneSchemaCommentaryContent => (
+                vec![commentary, (SCHEMA_CONTENT, Some(Phase::FinalAnswer))],
+                0,
+            ),
+            Self::AutoSchemaContentThenCalls => (vec![(SCHEMA_CONTENT, None)], 2),
         }
     }
 
@@ -236,9 +269,10 @@ impl ToolCallMixVariant {
     /// visible-text contract of `UnifiedParser::build_output_grammar`: with a
     /// schema, content before the calls is one schema-valid preamble or
     /// nothing, the calls must follow it, no content comes before the answer,
-    /// and nothing may follow a single call. `auto` with a schema, which most
-    /// cases run, checks every model for free content before the calls, and
-    /// for the preamble probes where the case runs the preamble variant.
+    /// and nothing may follow a single call; next to labeled commentary, the
+    /// answer still holds the schema. `auto` with a schema, which most cases
+    /// run, checks every model for free content before the calls, and for the
+    /// preamble probes where the case runs the preamble variant.
     ///
     /// Content after parallel calls is not replayed: builders that build them
     /// as triggered tags with `at_least_one` (Qwen3, Qwen3.5, MiMo, Step-5,
@@ -250,18 +284,25 @@ impl ToolCallMixVariant {
             | Self::Required
             | Self::Named
             | Self::NoneSchema
-            | Self::AutoSchemaContent => &[],
+            | Self::AutoSchemaContent
+            | Self::AutoSchemaCommentaryCalls => &[],
             Self::AutoSchemaCalls => &[
                 ContentThenCalls,
                 PreambleWithoutCall,
                 PreamblesThenCalls,
                 PreambleThenAnswer,
             ],
-            Self::RequiredSchema => &[ContentThenCalls, PreambleWithoutCall, PreamblesThenCalls],
+            Self::RequiredSchema => &[
+                ContentThenCalls,
+                PreambleWithoutCall,
+                PreamblesThenCalls,
+                InvokesInOneBlock,
+            ],
             Self::AutoSchemaSingleCall => &[ContentThenCalls, CallThenContent, ParallelCalls],
             Self::AutoSchemaContentThenCalls => {
                 &[PreambleWithoutCall, PreamblesThenCalls, PreambleThenAnswer]
             }
+            Self::NoneSchemaCommentaryContent => &[ProseAnswer, SpelledMarkers],
         }
     }
 }
@@ -285,6 +326,16 @@ enum RejectedGeneration {
     /// The preamble message of the content-then-calls completion, then the
     /// schema-valid answer of a variant answered with content.
     PreambleThenAnswer,
+    /// The two calls of the `required` completion as two invokes in the ATEM
+    /// block of one message, for formats that write ATEM calls.
+    InvokesInOneBlock,
+    /// The completion of `none` with a JSON schema, with content in place of
+    /// the schema-valid answer.
+    ProseAnswer,
+    /// The completion of `none` with a JSON schema, with its special tokens
+    /// spelled in ordinary tokens, for formats whose grammar writes them as
+    /// tokens.
+    SpelledMarkers,
 }
 
 impl RoundtripCase {
@@ -521,9 +572,7 @@ impl RoundtripCase {
             thinking_behavior: ThinkingBehavior::DisableReasoning { default: true },
             json_style: JsonStyle::Spaced,
             sort_json_keys: false,
-            // The Muse parser builds no tool grammar, so `auto` with a schema
-            // is refused.
-            with_schema: &[ToolCallMixVariant::NoneSchema],
+            with_schema: ToolCallMixVariant::WITH_SCHEMA_AND_COMMENTARY,
         }
     }
 
@@ -540,8 +589,6 @@ impl RoundtripCase {
             thinking_behavior: ThinkingBehavior::Always { value: true },
             json_style: JsonStyle::Spaced,
             sort_json_keys: false,
-            // The Muse parser builds no tool grammar, so `auto` with a schema
-            // is refused.
             with_schema: &[ToolCallMixVariant::NoneSchema],
         }
     }
@@ -559,7 +606,7 @@ impl RoundtripCase {
             thinking_behavior: ThinkingBehavior::Always { value: true },
             json_style: JsonStyle::Spaced,
             sort_json_keys: false,
-            with_schema: &[ToolCallMixVariant::NoneSchema],
+            with_schema: ToolCallMixVariant::WITH_SCHEMA_AND_COMMENTARY,
         }
     }
 
@@ -777,7 +824,7 @@ roundtrip_tests! {
     hy_v4 => [reasoning_and_content, tool_call_mix],
     muse_spark => [reasoning_and_content, tool_call_mix, phased_answer],
     muse_glimmer => [reasoning_and_content, phased_answer], // Glimmer drops content on tool-call turns in history
-    muse_glimmer_15 => [reasoning_and_content, phased_answer],
+    muse_glimmer_15 => [reasoning_and_content, tool_call_mix, phased_answer],
     // Harmony strips reasoning in history if there's no tool call.
     gpt_oss => [tool_call_mix, phased_commentary],
     inkling => [reasoning_and_content, tool_call_mix],
@@ -974,16 +1021,19 @@ async fn run_roundtrip_tool_call_mix_inner(
     );
     request.sampling_params.structured_outputs = variant.structured_outputs();
     request.tool_context.parallel_tool_calls = variant.parallel_tool_calls();
+    request.label_commentary = variant.label_commentary();
     let expected_reasoning = "Need call the weather and add tools.";
     let (expected_text, tool_call_count) = variant.expected();
 
     let mut content = vec![AssistantContentBlock::Reasoning {
         text: expected_reasoning.to_string(),
     }];
-    content.extend(expected_text.map(|text| AssistantContentBlock::Text {
-        text: text.to_string(),
-        phase: None,
-    }));
+    content.extend(
+        expected_text.iter().map(|&(text, phase)| AssistantContentBlock::Text {
+            text: text.to_string(),
+            phase,
+        }),
+    );
     let tool_calls = [
         AssistantContentBlock::ToolCall(AssistantToolCall {
             id: "functions.get_weather:0".to_string(),
@@ -1010,7 +1060,7 @@ async fn run_roundtrip_tool_call_mix_inner(
     );
     assert_eq!(
         result.parsed_message.text(),
-        expected_text.unwrap_or_default()
+        expected_text.iter().map(|(text, _)| *text).collect::<String>()
     );
 
     let tool_calls = result.parsed_message.tool_calls().collect::<Vec<_>>();
@@ -1569,6 +1619,11 @@ struct GrammarReplayGeneration {
     /// Generated token IDs presented to the matcher, ending with a stop token.
     #[serde(serialize_with = "serialize_one_line")]
     generation_token_ids: Vec<u32>,
+    /// Whether the token IDs spell the completion's special tokens in
+    /// ordinary tokens, so they decode to the completion without being its
+    /// encoding.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    spelled: bool,
 }
 
 /// Serialize a token ID list on one line inside the pretty-printed file.
@@ -1657,6 +1712,7 @@ fn check_grammar_replay_file(
             GrammarReplayGeneration {
                 completion,
                 generation_token_ids,
+                spelled: false,
             },
         );
         variant_grammars.extend(result.output_grammar.map(|grammar| (variant, grammar)));
@@ -1686,7 +1742,11 @@ fn check_grammar_replay_file(
     // The preamble message, inserted at its offset into the `required`
     // completion.
     let preamble = content_then_calls.as_deref().and_then(|with| inserted_message(with, required));
+    let none_schema = generations
+        .get(&ToolCallMixVariant::NoneSchema)
+        .map(|generation| generation.completion.clone());
     let rejected_generation = |rejected| -> Result<Option<GrammarReplayGeneration>> {
+        let none_schema = || none_schema.clone().context("`none` with a schema did not run");
         let completion = match rejected {
             RejectedGeneration::ContentThenCalls => auto.clone(),
             RejectedGeneration::CallThenContent => format!("{named}{CONTENT}"),
@@ -1719,12 +1779,24 @@ fn check_grammar_replay_file(
                 );
                 format!("{}{message}{}", &content[..offset], &content[offset..])
             }
+            RejectedGeneration::InvokesInOneBlock => match invokes_in_one_block(required) {
+                Some(completion) => completion,
+                None => return Ok(None),
+            },
+            RejectedGeneration::ProseAnswer => none_schema()?.replace(SCHEMA_CONTENT, CONTENT),
+            RejectedGeneration::SpelledMarkers => none_schema()?,
         };
-        let mut generation_token_ids = tokenizer.encode(&completion, false)?;
+        let spelled = rejected == RejectedGeneration::SpelledMarkers;
+        let mut generation_token_ids = if spelled {
+            spelled_token_ids(tokenizer.as_ref(), &completion)?
+        } else {
+            tokenizer.encode(&completion, false)?
+        };
         generation_token_ids.push(stop_token_id);
         Ok(Some(GrammarReplayGeneration {
             completion,
             generation_token_ids,
+            spelled,
         }))
     };
 
@@ -1831,6 +1903,39 @@ fn inserted_message<'a>(with: &'a str, without: &str) -> Option<(usize, &'a str)
     let rest = &without[offset..];
     let end = with.len().checked_sub(rest.len())?;
     (end > offset && with.ends_with(rest)).then(|| (offset, &with[offset..end]))
+}
+
+/// Token IDs of `completion` with each special token, spelled `<|NAME|>`,
+/// written in ordinary tokens: `<|` and then `NAME|>`.
+fn spelled_token_ids(tokenizer: &dyn Tokenizer, completion: &str) -> Result<Vec<u32>> {
+    let mut token_ids = Vec::new();
+    let mut rest = completion;
+    while let Some(open) = rest.find("<|") {
+        let Some(close) = rest[open..].find("|>").map(|close| open + close + "|>".len()) else {
+            break;
+        };
+        token_ids.extend(tokenizer.encode(&rest[..open], false)?);
+        token_ids.extend(tokenizer.encode("<|", false)?);
+        token_ids.extend(tokenizer.encode(&rest[open + "<|".len()..close], false)?);
+        rest = &rest[close..];
+    }
+    token_ids.extend(tokenizer.encode(rest, false)?);
+    Ok(token_ids)
+}
+
+/// `completion` with the ATEM block of its second call message joined into
+/// the first one's, or `None` when it holds no two ATEM call messages.
+fn invokes_in_one_block(completion: &str) -> Option<String> {
+    const BOUNDARY: &str = "</atem:invoke>\n</atem:function_calls><|eom|><|start|>assistant to=";
+    const BLOCK_OPEN: &str = "<atem:function_calls>\n";
+    let boundary = completion.find(BOUNDARY)?;
+    let next = &completion[boundary + BOUNDARY.len()..];
+    let invoke = next.find(BLOCK_OPEN)? + BLOCK_OPEN.len();
+    Some(format!(
+        "{}</atem:invoke>\n{}",
+        &completion[..boundary],
+        &next[invoke..]
+    ))
 }
 
 fn test_tools() -> Vec<ChatTool> {
