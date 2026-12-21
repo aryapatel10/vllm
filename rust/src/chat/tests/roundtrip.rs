@@ -810,6 +810,7 @@ async fn run_roundtrip_reasoning_and_content_inner(
         }
         content.push(AssistantContentBlock::Text {
             text: expected_text.to_string(),
+            phase: None,
         });
         AssistantMessage { content }
     };
@@ -874,6 +875,7 @@ async fn run_roundtrip_tool_call_mix_inner(
     }];
     content.extend(expected_text.map(|text| AssistantContentBlock::Text {
         text: text.to_string(),
+        phase: None,
     }));
     let tool_calls = [
         AssistantContentBlock::ToolCall(AssistantToolCall {
