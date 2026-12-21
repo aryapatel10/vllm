@@ -167,7 +167,19 @@ enum ToolCallMixVariant {
     /// `auto` with a JSON schema, answered with tool calls only: builder
     /// grammars hold either schema-valid content or the calls.
     AutoSchemaCalls,
+    /// `auto` with a JSON schema and `parallel_tool_calls: false`, answered
+    /// with a single tool call.
+    AutoSchemaSingleCall,
+    /// `required` with a JSON schema, answered with tool calls only.
+    RequiredSchema,
+    /// `auto` with a JSON schema, answered with schema-valid content and then
+    /// tool calls: the content is a preamble, which the schema governs.
+    AutoSchemaContentThenCalls,
 }
+
+/// The content of the `auto` variant, which no schema variant may write next
+/// to its calls.
+const CONTENT: &str = "I will call the tools.";
 
 /// The schema-valid content of the schema variants answered with content.
 const SCHEMA_CONTENT: &str = r#"{"answer":"sunny"}"#;
@@ -182,8 +194,12 @@ impl ToolCallMixVariant {
 
     fn tool_choice(self) -> ChatToolChoice {
         match self {
-            Self::Auto | Self::AutoSchemaContent | Self::AutoSchemaCalls => ChatToolChoice::Auto,
-            Self::Required => ChatToolChoice::Required,
+            Self::Auto
+            | Self::AutoSchemaContent
+            | Self::AutoSchemaCalls
+            | Self::AutoSchemaSingleCall
+            | Self::AutoSchemaContentThenCalls => ChatToolChoice::Auto,
+            Self::Required | Self::RequiredSchema => ChatToolChoice::Required,
             Self::Named => ChatToolChoice::Function {
                 name: "get_weather".to_string(),
             },
@@ -191,12 +207,12 @@ impl ToolCallMixVariant {
         }
     }
 
+    fn parallel_tool_calls(self) -> bool {
+        self != Self::AutoSchemaSingleCall
+    }
+
     fn structured_outputs(self) -> Option<StructuredOutputsParams> {
-        matches!(
-            self,
-            Self::NoneSchema | Self::AutoSchemaContent | Self::AutoSchemaCalls
-        )
-        .then(|| {
+        (!matches!(self, Self::Auto | Self::Required | Self::Named)).then(|| {
             StructuredOutputsParams::json(serde_json::json!({
                 "type": "object",
                 "properties": { "answer": { "type": "string" } },
@@ -208,12 +224,58 @@ impl ToolCallMixVariant {
     /// The expected text content and number of tool calls.
     fn expected(self) -> (Option<&'static str>, usize) {
         match self {
-            Self::Auto => (Some("I will call the tools."), 2),
-            Self::Required | Self::AutoSchemaCalls => (None, 2),
-            Self::Named => (None, 1),
+            Self::Auto => (Some(CONTENT), 2),
+            Self::Required | Self::AutoSchemaCalls | Self::RequiredSchema => (None, 2),
+            Self::Named | Self::AutoSchemaSingleCall => (None, 1),
             Self::NoneSchema | Self::AutoSchemaContent => (Some(SCHEMA_CONTENT), 0),
+            Self::AutoSchemaContentThenCalls => (Some(SCHEMA_CONTENT), 2),
         }
     }
+
+    /// The generations this variant's output grammar must reject: with a
+    /// schema, content before the calls is one schema-valid preamble or
+    /// nothing, the calls must follow it, no content comes before the answer,
+    /// and nothing may follow a single call. Content after parallel calls is
+    /// not replayed: builders that build them as triggered tags with
+    /// `at_least_one` still admit it. Only the variants a case runs for this
+    /// check carry them.
+    fn rejected(self) -> &'static [RejectedGeneration] {
+        use RejectedGeneration::*;
+        match self {
+            Self::Auto
+            | Self::Required
+            | Self::Named
+            | Self::NoneSchema
+            | Self::AutoSchemaContent
+            | Self::AutoSchemaCalls => &[],
+            Self::RequiredSchema => &[ContentThenCalls, PreambleWithoutCall, PreamblesThenCalls],
+            Self::AutoSchemaSingleCall => &[ContentThenCalls, CallThenContent, ParallelCalls],
+            Self::AutoSchemaContentThenCalls => {
+                &[PreambleWithoutCall, PreamblesThenCalls, PreambleThenAnswer]
+            }
+        }
+    }
+}
+
+/// A generation an output grammar must reject, built from the completions of
+/// the variants without a schema.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum RejectedGeneration {
+    /// The `auto` completion: content, then the calls.
+    ContentThenCalls,
+    /// The `named` completion, then content.
+    CallThenContent,
+    /// The two calls of the `required` completion.
+    ParallelCalls,
+    /// The schema-valid preamble of the content-then-calls completion,
+    /// ending the turn.
+    PreambleWithoutCall,
+    /// The content-then-calls completion with its preamble message twice.
+    PreamblesThenCalls,
+    /// The preamble message of the content-then-calls completion, then the
+    /// schema-valid answer of a variant answered with content.
+    PreambleThenAnswer,
 }
 
 impl RoundtripCase {
@@ -581,7 +643,15 @@ impl RoundtripCase {
             thinking_behavior: ThinkingBehavior::Always { value: true },
             json_style: JsonStyle::Compact,
             sort_json_keys: false,
-            with_schema: &[ToolCallMixVariant::AutoSchemaCalls],
+            // Harmony's own grammar keeps the answer constraint on a preamble
+            // before calls, a forced call, and a single call, which the
+            // variants with generations it must reject check.
+            with_schema: &[
+                ToolCallMixVariant::AutoSchemaCalls,
+                ToolCallMixVariant::AutoSchemaSingleCall,
+                ToolCallMixVariant::RequiredSchema,
+                ToolCallMixVariant::AutoSchemaContentThenCalls,
+            ],
         }
     }
 
@@ -786,6 +856,7 @@ async fn run_roundtrip_tool_call_mix_inner(
         case.thinking_behavior,
     );
     request.sampling_params.structured_outputs = variant.structured_outputs();
+    request.tool_context.parallel_tool_calls = variant.parallel_tool_calls();
     let expected_reasoning = "Need call the weather and add tools.";
     let (expected_text, tool_call_count) = variant.expected();
 
@@ -1358,7 +1429,8 @@ struct GrammarReplayFile {
     grammars: Vec<GrammarReplayCase>,
 }
 
-/// One parser-built output grammar with the generations it must accept.
+/// One parser-built output grammar with the generations it must accept and
+/// those it must reject.
 #[derive(Serialize)]
 struct GrammarReplayCase {
     /// Parser-built grammar; only token-zero grammars are replayed from the
@@ -1366,6 +1438,9 @@ struct GrammarReplayCase {
     grammar: BuiltOutputGrammar,
     /// Generations keyed by the fixture variants whose requests build this grammar.
     generations: BTreeMap<ToolCallMixVariant, GrammarReplayGeneration>,
+    /// Generations the grammar must reject, per [`ToolCallMixVariant::rejected`].
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    rejected: BTreeMap<RejectedGeneration, GrammarReplayGeneration>,
 }
 
 /// One rendered completion replayed against its output grammar.
@@ -1405,13 +1480,7 @@ fn check_grammar_replay_file(
     let model_name = case.model_id.rsplit_once('/').map_or(case.model_id, |(_, name)| name);
     let path = grammar_replay_dir().join(format!("{model_name}.json"));
     let outline_path = path.with_extension("txt");
-    let results = results
-        .into_iter()
-        .filter_map(|(variant, result)| {
-            Some((variant, result.output_grammar?, result.closed_completion))
-        })
-        .collect::<Vec<_>>();
-    if results.is_empty() {
+    if results.iter().all(|(_, result)| result.output_grammar.is_none()) {
         for path in [&path, &outline_path] {
             ensure!(
                 !path.exists(),
@@ -1441,11 +1510,12 @@ fn check_grammar_replay_file(
         case.assistant_stop_suffix
     );
 
-    let mut grammars = Vec::<GrammarReplayCase>::new();
-    for (variant, grammar, closed_completion) in results {
+    let mut generations = BTreeMap::new();
+    let mut variant_grammars = Vec::new();
+    for (variant, result) in results {
         let (completion, mut generation_token_ids) = match completion_body(
             tokenizer.as_ref(),
-            &closed_completion,
+            &result.closed_completion,
             case.assistant_stop_suffix,
         )? {
             CompletionBody::Text(body) => (body.to_string(), tokenizer.encode(body, false)?),
@@ -1464,18 +1534,102 @@ fn check_grammar_replay_file(
             ),
             _ => (completion, generation_token_ids),
         };
-        let generation = GrammarReplayGeneration {
+        generations.insert(
+            variant,
+            GrammarReplayGeneration {
+                completion,
+                generation_token_ids,
+            },
+        );
+        variant_grammars.extend(result.output_grammar.map(|grammar| (variant, grammar)));
+    }
+
+    let completion = |variant| {
+        generations
+            .get(&variant)
+            .map(|generation: &GrammarReplayGeneration| generation.completion.clone())
+            .context("variant without a schema did not run")
+    };
+    let (auto, required, named) = &(
+        completion(ToolCallMixVariant::Auto)?,
+        completion(ToolCallMixVariant::Required)?,
+        completion(ToolCallMixVariant::Named)?,
+    );
+    let content_then_calls = generations
+        .get(&ToolCallMixVariant::AutoSchemaContentThenCalls)
+        .map(|generation| generation.completion.clone());
+    let content = [
+        ToolCallMixVariant::AutoSchemaContent,
+        ToolCallMixVariant::NoneSchema,
+    ]
+    .iter()
+    .find_map(|variant| generations.get(variant))
+    .map(|generation| generation.completion.clone());
+    // The preamble message, inserted at its offset into the `required`
+    // completion.
+    let preamble = content_then_calls.as_deref().and_then(|with| inserted_message(with, required));
+    let rejected_generation = |rejected| -> Result<Option<GrammarReplayGeneration>> {
+        let completion = match rejected {
+            RejectedGeneration::ContentThenCalls => auto.clone(),
+            RejectedGeneration::CallThenContent => format!("{named}{CONTENT}"),
+            // A format that ends the turn at a call, such as Harmony, holds
+            // one call per completion, so there are no parallel calls.
+            RejectedGeneration::ParallelCalls if required == named => return Ok(None),
+            RejectedGeneration::ParallelCalls => required.clone(),
+            RejectedGeneration::PreambleWithoutCall => {
+                let Some(with) = &content_then_calls else {
+                    return Ok(None);
+                };
+                let end = with.find(SCHEMA_CONTENT).context("no preamble")? + SCHEMA_CONTENT.len();
+                with[..end].to_string()
+            }
+            RejectedGeneration::PreamblesThenCalls => {
+                let (Some(with), Some((offset, message))) = (&content_then_calls, preamble) else {
+                    return Ok(None);
+                };
+                format!("{}{message}{}", &with[..offset], &with[offset..])
+            }
+            RejectedGeneration::PreambleThenAnswer => {
+                let (Some(with), Some(content), Some((offset, message))) =
+                    (&content_then_calls, &content, preamble)
+                else {
+                    return Ok(None);
+                };
+                ensure!(
+                    content.get(..offset) == with.get(..offset),
+                    "the answer completion starts unlike the content-then-calls one"
+                );
+                format!("{}{message}{}", &content[..offset], &content[offset..])
+            }
+        };
+        let mut generation_token_ids = tokenizer.encode(&completion, false)?;
+        generation_token_ids.push(stop_token_id);
+        Ok(Some(GrammarReplayGeneration {
             completion,
             generation_token_ids,
-        };
-        match grammars.iter_mut().find(|case| case.grammar == grammar) {
-            Some(case) => {
-                case.generations.insert(variant, generation);
+        }))
+    };
+
+    let mut grammars = Vec::<GrammarReplayCase>::new();
+    for (variant, grammar) in variant_grammars {
+        let generation = generations.remove(&variant).context("generation of a variant")?;
+        let index = match grammars.iter().position(|case| case.grammar == grammar) {
+            Some(index) => index,
+            None => {
+                grammars.push(GrammarReplayCase {
+                    grammar,
+                    generations: BTreeMap::new(),
+                    rejected: BTreeMap::new(),
+                });
+                grammars.len() - 1
             }
-            None => grammars.push(GrammarReplayCase {
-                grammar,
-                generations: BTreeMap::from([(variant, generation)]),
-            }),
+        };
+        let case = &mut grammars[index];
+        case.generations.insert(variant, generation);
+        for &rejected in variant.rejected() {
+            if let Some(generation) = rejected_generation(rejected)? {
+                case.rejected.insert(rejected, generation);
+            }
         }
     }
 
@@ -1546,6 +1700,21 @@ fn roundtrip_request(
 }
 
 /// Return the function tools used by the multiple-tool-call fixture.
+/// The message `with` holds in addition to `without`, and its offset: `with`
+/// is `without` with the message inserted there. The offset is where they
+/// part, which may fall inside the message when it starts like the text after
+/// it; inserting the message again at the offset still repeats it.
+fn inserted_message<'a>(with: &'a str, without: &str) -> Option<(usize, &'a str)> {
+    let offset = with
+        .char_indices()
+        .zip(without.chars())
+        .find(|((_, a), b)| a != b)
+        .map(|((index, _), _)| index)?;
+    let rest = &without[offset..];
+    let end = with.len().checked_sub(rest.len())?;
+    (end > offset && with.ends_with(rest)).then(|| (offset, &with[offset..end]))
+}
+
 fn test_tools() -> Vec<ChatTool> {
     vec![
         ChatTool {

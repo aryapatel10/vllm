@@ -3,13 +3,14 @@
 
 //! Replays the grammar cases exported by the roundtrip tests through the real
 //! XGrammar, so that parser-built output grammars are checked against the
-//! engine's compiler and matcher.
+//! engine's compiler and matcher, for the generations they must accept and
+//! those they must reject.
 
 use std::path::PathBuf;
 use std::process::Command;
 
 #[test]
-fn xgrammar_accepts_roundtrip_generations() {
+fn xgrammar_replays_roundtrip_generations() {
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/grammar_replay.py");
     let output = Command::new(&script)
         .output()

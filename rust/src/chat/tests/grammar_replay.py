@@ -27,11 +27,12 @@
 """Replay the grammar cases exported by the roundtrip tests through XGrammar.
 
 Each file holds one model's distinct output grammars, each with the generations
-of the fixture variants that build it. Every grammar is compiled against the
-model tokenizer the same way as `vllm/v1/structured_output/backend_xgrammar.py`.
-The generations of token-zero grammars are then replayed from the first
-generated token: each token must be allowed by the bitmask and accepted by the
-matcher, and the final stop token must terminate it.
+of the fixture variants that build it and the generations it must reject. Every
+grammar is compiled against the model tokenizer the same way as
+`vllm/v1/structured_output/backend_xgrammar.py`. The generations of token-zero
+grammars are then replayed from the first generated token: each token must be
+allowed by the bitmask and accepted by the matcher, and the final stop token
+must terminate it. A rejected generation must fail one of these checks.
 """
 
 import json
@@ -71,6 +72,30 @@ def replay(
     model: dict, grammar: dict, compiled: xgr.CompiledGrammar, generation: dict
 ) -> str:
     """Check one generation of a grammar and return a summary of what was checked."""
+    summary = replay_tokens(model, grammar, compiled, generation)
+    if summary is not None:
+        raise AssertionError(summary)
+    if grammar["coverage"] != "from_token_zero":
+        return f"compiled only ({grammar['coverage']} is gated by the engine)"
+    return f"replayed {len(generation['generation_token_ids'])} tokens from token zero"
+
+
+def reject(
+    model: dict, grammar: dict, compiled: xgr.CompiledGrammar, generation: dict
+) -> str:
+    """Check that a grammar rejects one generation and return where it does."""
+    if grammar["coverage"] != "from_token_zero":
+        raise AssertionError(f"{grammar['coverage']} grammars are not replayed")
+    summary = replay_tokens(model, grammar, compiled, generation)
+    if summary is None:
+        raise AssertionError("accepted")
+    return summary
+
+
+def replay_tokens(
+    model: dict, grammar: dict, compiled: xgr.CompiledGrammar, generation: dict
+) -> str | None:
+    """Replay one generation and return why the grammar rejects it, if it does."""
     tokenizer, _ = load_tokenizer(model["model_id"], model["vocab_size"])
     token_ids = generation["generation_token_ids"]
 
@@ -84,7 +109,7 @@ def replay(
         )
 
     if grammar["coverage"] != "from_token_zero":
-        return f"compiled only ({grammar['coverage']} is gated by the engine)"
+        return None
 
     matcher = xgr.GrammarMatcher(
         compiled, override_stop_tokens=model["all_stop_token_ids"]
@@ -95,13 +120,13 @@ def replay(
         allowed = (bitmask[0, token_id // 32].item() >> (token_id % 32)) & 1
         if not allowed or not matcher.accept_token(token_id):
             prefix = tokenizer.decode(token_ids[:index])
-            raise AssertionError(
+            return (
                 f"token {index} ({token_id}, {tokenizer.decode([token_id])!r}) "
                 f"rejected after {prefix!r}"
             )
     if not matcher.is_terminated():
-        raise AssertionError("matcher not terminated after the stop token")
-    return f"replayed {len(token_ids)} tokens from token zero"
+        return "matcher not terminated after the stop token"
+    return None
 
 
 def check_model(path: Path) -> tuple[list[str], list[str]]:
@@ -111,15 +136,22 @@ def check_model(path: Path) -> tuple[list[str], list[str]]:
     for case in model["grammars"]:
         grammar = case["grammar"]
         coverage = grammar["coverage"]
+        names = ", ".join(case["generations"])
         try:
             compiled = compile_grammar(model, grammar)
         except Exception as error:
-            names = ", ".join(case["generations"])
             err.append(f"FAIL {path.name} {names} [{coverage}]: {error}")
             continue
-        for name, generation in case["generations"].items():
+        checks = [
+            (name, generation, replay)
+            for name, generation in case["generations"].items()
+        ] + [
+            (f"{names} rejects {name}", generation, reject)
+            for name, generation in case.get("rejected", {}).items()
+        ]
+        for name, generation, check in checks:
             try:
-                summary = replay(model, grammar, compiled, generation)
+                summary = check(model, grammar, compiled, generation)
             except Exception as error:
                 err.append(f"FAIL {path.name} {name} [{coverage}]: {error}")
             else:
