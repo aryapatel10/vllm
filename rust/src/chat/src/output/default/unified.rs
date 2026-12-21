@@ -43,8 +43,10 @@ struct UnifiedParserState {
     /// than joined into one text.
     label_commentary: bool,
     /// Whether visible text was emitted, which later text of another run is
-    /// joined to with `\n` when visible text is joined.
+    /// joined to with `text_separator` when visible text is joined.
     text_emitted: bool,
+    /// The parser's [`UnifiedParser::visible_text_separator`].
+    text_separator: &'static str,
     /// The phase of the parser event before, if it was visible text.
     text_phase: Option<Phase>,
 }
@@ -53,6 +55,7 @@ impl UnifiedParserState {
     /// Create one fresh unified parsing state for a new streamed response.
     fn new(parser: Box<dyn UnifiedParser>, attach_logprobs: bool, label_commentary: bool) -> Self {
         Self {
+            text_separator: parser.visible_text_separator(),
             parser,
             parser_failed: false,
             open_call_index: None,
@@ -210,7 +213,7 @@ impl UnifiedParserState {
     /// its phase. Otherwise visible text is joined into one text without a
     /// phase, as Chat Completions and Messages present it: text of a phase
     /// that does not continue the parser event before follows earlier text
-    /// after `\n`, as consecutive messages of one phase do in the parser.
+    /// after the parser's separator.
     fn push_text(
         &mut self,
         events: &mut Vec<AssistantEvent>,
@@ -221,7 +224,7 @@ impl UnifiedParserState {
         let (text, phase) = if self.label_commentary {
             (text, phase)
         } else if phase.is_some() && !continues && self.text_emitted {
-            let mut joined = DecodedText::unattributed("\n");
+            let mut joined = DecodedText::unattributed(self.text_separator);
             joined.append(text);
             (joined, None)
         } else {
@@ -416,6 +419,7 @@ mod tests {
         tool_call_id: Option<String>,
         finish_output: Option<UnifiedParserOutput>,
         finish_error_reset_text: Option<String>,
+        text_separator: &'static str,
     }
 
     impl ScriptedParser {
@@ -426,7 +430,13 @@ mod tests {
                 tool_call_id: Some("call_test".to_string()),
                 finish_output: None,
                 finish_error_reset_text: None,
+                text_separator: "",
             }
+        }
+
+        fn with_text_separator(mut self, separator: &'static str) -> Self {
+            self.text_separator = separator;
+            self
         }
 
         fn with_finish_output(mut self, output: UnifiedParserOutput) -> Self {
@@ -468,6 +478,10 @@ mod tests {
 
         fn tool_call_id(&self, _tool_index: usize) -> Option<&str> {
             self.tool_call_id.as_deref()
+        }
+
+        fn visible_text_separator(&self) -> &'static str {
+            self.text_separator
         }
 
         fn finish(&mut self) -> vllm_parser::unified::Result<UnifiedParserOutput> {
@@ -641,9 +655,11 @@ mod tests {
                 finished_delta("e"),
             ]
         };
-        for (label_commentary, expected) in [
+        // Unlabeled, a later run follows after the parser's separator.
+        for (label_commentary, separator, expected) in [
             (
                 true,
+                "\n",
                 expect![[r#"
                 [
                     Text {
@@ -672,6 +688,7 @@ mod tests {
             ),
             (
                 false,
+                "\n",
                 expect![[r#"
                 [
                     Text {
@@ -688,9 +705,28 @@ mod tests {
                 ]
             "#]],
             ),
+            (
+                false,
+                "",
+                expect![[r#"
+                [
+                    Text {
+                        text: "One.\nTwo.",
+                        phase: None,
+                    },
+                    Reasoning {
+                        text: "Think.",
+                    },
+                    Text {
+                        text: "Three.Done.",
+                        phase: None,
+                    },
+                ]
+            "#]],
+            ),
         ] {
             let stream = stream::iter(updates().into_iter().map(Ok));
-            let parser = ScriptedParser::new(steps());
+            let parser = ScriptedParser::new(steps()).with_text_separator(separator);
             let parsed = unified_event_stream(stream, Box::new(parser), false, label_commentary);
             let events = structured_chat_event_stream(parsed, None)
                 .collect::<Vec<_>>()

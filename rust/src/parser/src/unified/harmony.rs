@@ -416,6 +416,10 @@ impl UnifiedParser for HarmonyUnifiedParser {
         true
     }
 
+    fn visible_text_separator(&self) -> &'static str {
+        "\n"
+    }
+
     fn build_output_grammar(
         &self,
         ctx: &OutputGrammarContext<'_>,

@@ -18,11 +18,12 @@
 //!  to=user<|message|>FINAL<|eot|>
 //! ```
 //!
-//! `self` bodies are reasoning, `commentary`/`user` bodies are visible text,
-//! and any other recipient names a tool whose body is one ATEM block with one
-//! or more `<atem:invoke>` calls. Each invoke streams as one tool call: its
-//! name once the open tag is complete, then its arguments JSON object in
-//! parameter order. A parameter whose schema admits only a string retains its
+//! `self` bodies are reasoning, `commentary` and `user` bodies are visible
+//! text with the phase their recipient names, joined without a separator as
+//! Python joins them, and any other recipient names a tool whose body is one
+//! ATEM block with one or more `<atem:invoke>` calls. Each invoke streams as
+//! one tool call: its name once the open tag is complete, then its arguments
+//! JSON object in parameter order. A parameter whose schema admits only a string retains its
 //! raw text, which streams as it arrives, escaped into a JSON string. Any other
 //! value is decoded once complete: JSON when it decodes to a type the schema
 //! admits, and its raw text otherwise. A parameter repeated within one invoke
@@ -48,7 +49,8 @@ use winnow::stream::Partial;
 use winnow::token::{literal, rest, take_till, take_until, take_while};
 
 use super::{
-    Result, UnifiedParser, UnifiedParserContext, UnifiedParserError, UnifiedParserOutput, token_id,
+    Phase, Result, UnifiedParser, UnifiedParserContext, UnifiedParserError, UnifiedParserOutput,
+    token_id,
 };
 use crate::schema::{JsonType, OptionSource, SchemaRoot};
 use crate::tool::{JsonStyle, OpenToolCall, Tool};
@@ -88,7 +90,9 @@ type MuseInput<'i> = Partial<&'i str>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum MuseEvent {
-    Text,
+    Text {
+        phase: Phase,
+    },
     Reasoning,
     /// Structural noise consumed without emitting anything.
     Skip,
@@ -136,8 +140,9 @@ enum MuseMode {
     /// Inside a `to=self` segment (private reasoning), or a bare `<|message|>`
     /// segment without recipient.
     Reasoning,
-    /// Inside a `to=commentary`/`to=user` segment (visible text).
-    Text,
+    /// Inside a `to=commentary` or `to=user` segment: visible text of
+    /// `phase`.
+    Text { phase: Phase },
     /// Inside a tool segment, streaming its ATEM block.
     Tool { block: AtemBlock },
     /// Dropping text until the next segment boundary: noise after a complete
@@ -243,13 +248,18 @@ impl MuseUnifiedParser {
         output: &mut UnifiedParserOutput,
     ) -> Result<()> {
         match event {
-            MuseEvent::Text => output.push_text(piece),
+            MuseEvent::Text { phase } => output.push_phased_text(piece, phase),
             MuseEvent::Reasoning => output.push_reasoning(piece),
             MuseEvent::Skip => {}
             MuseEvent::SegmentHeader { recipient } => {
                 self.mode = match recipient.as_deref() {
                     None | Some("self") => MuseMode::Reasoning,
-                    Some("commentary" | "user") => MuseMode::Text,
+                    Some("commentary") => MuseMode::Text {
+                        phase: Phase::Commentary,
+                    },
+                    Some("user") => MuseMode::Text {
+                        phase: Phase::FinalAnswer,
+                    },
                     Some(DEVELOPER_RECIPIENT) => MuseMode::Skip,
                     Some(_) => MuseMode::Tool {
                         block: AtemBlock::Start,
@@ -378,9 +388,8 @@ impl UnifiedParser for MuseUnifiedParser {
             // A truncated header (or marker-free plain text) falls back to
             // visible text, matching how other unified parsers treat
             // incomplete output.
-            MuseMode::Header { .. } | MuseMode::Text => {
-                output.push_text(self.buffer.take());
-            }
+            MuseMode::Header { .. } => output.push_text(self.buffer.take()),
+            MuseMode::Text { phase } => output.push_phased_text(self.buffer.take(), *phase),
             MuseMode::Reasoning => output.push_reasoning(self.buffer.take()),
             MuseMode::Skip | MuseMode::Done => self.buffer.clear(),
             MuseMode::Tool { .. } => {
@@ -438,7 +447,7 @@ fn parse_next_muse_event(input: &mut MuseInput<'_>, mode: &mut MuseMode) -> Moda
         ))
         .parse_next(input),
         MuseMode::Reasoning => body_event(input, MuseEvent::Reasoning),
-        MuseMode::Text => body_event(input, MuseEvent::Text),
+        MuseMode::Text { phase } => body_event(input, MuseEvent::Text { phase: *phase }),
         MuseMode::Tool { block } => parse_atem_event(input, block),
         MuseMode::Skip => body_event(input, MuseEvent::Skip),
         MuseMode::Done => parse_done_event(input),
@@ -1579,6 +1588,67 @@ mod tests {
     }
 
     #[test]
+    fn visible_text_carries_the_phase_its_recipient_names() {
+        // Consecutive messages of one phase join without a separator, as
+        // Python's parser joins all visible text.
+        let text = concat!(
+            " to=commentary<|message|>One.<|eom|>",
+            "<|start|>assistant to=commentary<|message|>Two.<|eom|>",
+            "<|start|>assistant to=self<|message|>Think.<|eom|>",
+            "<|start|>assistant to=commentary<|message|>Three.<|eom|>",
+            "<|start|>assistant to=user<|message|>Done.<|eot|>",
+        );
+        let summary = |output: UnifiedParserOutput| {
+            output
+                .events
+                .into_iter()
+                .map(|event| match event {
+                    UnifiedParserEvent::Text { text, phase } => (phase, text.text),
+                    UnifiedParserEvent::Reasoning(text) => {
+                        (None, format!("reasoning: {}", text.text))
+                    }
+                    UnifiedParserEvent::ToolCall(call) => panic!("unexpected call {call:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
+        let whole = summary(test_parser().parse_complete(text).unwrap());
+        for (index, _) in text.char_indices().skip(1) {
+            let (head, tail) = text.split_at(index);
+            let mut parser = test_parser();
+            let mut output = parser.parse_chunk(head).unwrap();
+            output.append(parser.parse_complete(tail).unwrap());
+            assert_eq!(summary(output), whole, "split at {index}");
+        }
+        expect_test::expect![[r#"
+            [
+                (
+                    Some(
+                        Commentary,
+                    ),
+                    "One.Two.",
+                ),
+                (
+                    None,
+                    "reasoning: Think.",
+                ),
+                (
+                    Some(
+                        Commentary,
+                    ),
+                    "Three.",
+                ),
+                (
+                    Some(
+                        FinalAnswer,
+                    ),
+                    "Done.",
+                ),
+            ]
+        "#]]
+        .assert_debug_eq(&whole);
+    }
+
+    #[test]
     fn muse_mixed_channels_match_python_routing() {
         let text = concat!(
             "<|message|>Think.<|eom|>",
@@ -1605,7 +1675,9 @@ mod tests {
                         text: "Checking. ",
                         attributions: [],
                     },
-                    phase: None,
+                    phase: Some(
+                        Commentary,
+                    ),
                 },
                 ToolCall(
                     ToolCallDelta {
@@ -1627,7 +1699,9 @@ mod tests {
                         text: "Done.",
                         attributions: [],
                     },
-                    phase: None,
+                    phase: Some(
+                        FinalAnswer,
+                    ),
                 },
             ]
         "#]]

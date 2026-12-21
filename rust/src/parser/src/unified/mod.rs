@@ -317,6 +317,14 @@ pub trait UnifiedParser: Send {
         false
     }
 
+    /// Return the text that joins visible text to the text before it, where
+    /// a route that does not label phases joins all visible text into one and
+    /// the format's text events do not continue each other: after a phase
+    /// change, or across reasoning or a call. The default joins nothing.
+    fn visible_text_separator(&self) -> &'static str {
+        ""
+    }
+
     /// Return the tool strict level applied when the operator leaves
     /// `--tool-strict-level` unset.
     fn default_tool_strict_level(&self) -> ToolStrictLevel {
