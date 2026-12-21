@@ -575,6 +575,12 @@
           "completion": "Need call the weather and add tools.</think><tool_call>\n<function=get_weather>\n<parameter=location>\nShanghai\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=add>\n<parameter=y>\n1.0\n</parameter>\n<parameter=x>\n2\n</parameter>\n<parameter=items>\n[\"left\", \"right\"]\n</parameter>\n</function>\n</tool_call>",
           "generation_token_ids": [50249, 1926, 270, 9670, 305, 1258, 6704, 16, 128799, 128008, 201, 30, 8701, 110538, 65, 50219, 1018, 30, 41523, 31, 33182, 1018, 119606, 28011, 201, 1718, 41523, 1018, 1718, 8701, 1018, 128009, 128008, 201, 30, 8701, 31, 3327, 1018, 30, 41523, 60763, 1018, 19, 16, 18, 201, 1718, 41523, 1018, 30, 41523, 33577, 1018, 20, 201, 1718, 41523, 1018, 30, 41523, 31, 17173, 1018, 10931, 4589, 1760, 582, 2459, 35043, 1718, 41523, 1018, 1718, 8701, 1018, 128009, 128007]
         }
+      },
+      "rejected": {
+        "content_then_calls": {
+          "completion": "Need call the weather and add tools.</think>I will call the tools.<tool_call>\n<function=get_weather>\n<parameter=location>\nShanghai\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=add>\n<parameter=y>\n1.0\n</parameter>\n<parameter=x>\n2\n</parameter>\n<parameter=items>\n[\"left\", \"right\"]\n</parameter>\n</function>\n</tool_call>",
+          "generation_token_ids": [50249, 1926, 270, 9670, 305, 1258, 6704, 16, 128799, 43, 759, 1926, 270, 6704, 16, 128008, 201, 30, 8701, 110538, 65, 50219, 1018, 30, 41523, 31, 33182, 1018, 119606, 28011, 201, 1718, 41523, 1018, 1718, 8701, 1018, 128009, 128008, 201, 30, 8701, 31, 3327, 1018, 30, 41523, 60763, 1018, 19, 16, 18, 201, 1718, 41523, 1018, 30, 41523, 33577, 1018, 20, 201, 1718, 41523, 1018, 30, 41523, 31, 17173, 1018, 10931, 4589, 1760, 582, 2459, 35043, 1718, 41523, 1018, 1718, 8701, 1018, 128009, 128007]
+        }
       }
     }
   ]

@@ -232,13 +232,17 @@ impl ToolCallMixVariant {
         }
     }
 
-    /// The generations this variant's output grammar must reject: with a
+    /// The generations this variant's output grammar must reject, per the
+    /// visible-text contract of `UnifiedParser::build_output_grammar`: with a
     /// schema, content before the calls is one schema-valid preamble or
     /// nothing, the calls must follow it, no content comes before the answer,
-    /// and nothing may follow a single call. Content after parallel calls is
-    /// not replayed: builders that build them as triggered tags with
-    /// `at_least_one` still admit it. Only the variants a case runs for this
-    /// check carry them.
+    /// and nothing may follow a single call. `auto` with a schema, which most
+    /// cases run, checks every model for free content before the calls, and
+    /// for the preamble probes where the case runs the preamble variant.
+    ///
+    /// Content after parallel calls is not replayed: builders that build them
+    /// as triggered tags with `at_least_one` (Qwen3, Qwen3.5, MiMo, Step-5,
+    /// GLM-4.7) still admit it, a known gap.
     fn rejected(self) -> &'static [RejectedGeneration] {
         use RejectedGeneration::*;
         match self {
@@ -246,8 +250,13 @@ impl ToolCallMixVariant {
             | Self::Required
             | Self::Named
             | Self::NoneSchema
-            | Self::AutoSchemaContent
-            | Self::AutoSchemaCalls => &[],
+            | Self::AutoSchemaContent => &[],
+            Self::AutoSchemaCalls => &[
+                ContentThenCalls,
+                PreambleWithoutCall,
+                PreamblesThenCalls,
+                PreambleThenAnswer,
+            ],
             Self::RequiredSchema => &[ContentThenCalls, PreambleWithoutCall, PreamblesThenCalls],
             Self::AutoSchemaSingleCall => &[ContentThenCalls, CallThenContent, ParallelCalls],
             Self::AutoSchemaContentThenCalls => {
