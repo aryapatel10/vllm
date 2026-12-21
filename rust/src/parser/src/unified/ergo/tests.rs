@@ -591,6 +591,7 @@ fn check_grammar(
             tool_strict_level,
             parallel_tool_calls,
             answer,
+            commentary: None,
         })
         .unwrap();
     let rendered = match grammar {
