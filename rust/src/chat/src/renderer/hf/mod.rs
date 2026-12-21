@@ -21,7 +21,7 @@ use super::{ChatRenderer, RenderedPrompt, tool_call_arguments_or_empty};
 use crate::error::{Result, bail_invalid_continue_final_message, invalid_continue_final_message};
 use crate::request::{ChatContent, ChatContentPart, ChatMessage, ChatRequest, ResolvedToolContext};
 use crate::{
-    AssistantContentBlock, AssistantMessageExt, ChatTool, Error, LoadModelBackendsOptions,
+    AssistantContentBlock, AssistantMessageExt, ChatTool, Error, LoadModelBackendsOptions, Phase,
 };
 
 mod developer;
@@ -362,6 +362,9 @@ struct TemplateMessage<'a> {
     tool_calls: Option<Vec<TemplateToolCall>>,
     // Tool-role messages refer back to the assistant call they are answering.
     tool_call_id: Option<String>,
+    // Muse templates route an assistant message to its recipient, `user` when
+    // unset. Set to `commentary` for commentary text that carries its phase.
+    recipient: Option<&'static str>,
 }
 
 /// Chat content in the two shapes HF templates commonly expect.
@@ -427,18 +430,80 @@ fn to_template_messages<'a>(
     renders_tool_references: bool,
     multimodal: Option<&MultimodalRenderInfo>,
 ) -> Result<Vec<TemplateMessage<'a>>> {
-    messages
-        .iter()
-        .map(|message| {
-            to_template_message(
+    let mut template_messages = Vec::with_capacity(messages.len());
+    for message in messages {
+        match message {
+            ChatMessage::Assistant { content } if has_phased_text(content) => {
+                for run in phase_runs(content) {
+                    let commentary = run.iter().any(|block| {
+                        matches!(
+                            block,
+                            AssistantContentBlock::Text {
+                                phase: Some(Phase::Commentary),
+                                ..
+                            }
+                        )
+                    });
+                    template_messages.push(to_template_assistant_message(
+                        run,
+                        commentary.then_some("commentary"),
+                        content_format,
+                        multimodal,
+                    )?);
+                }
+            }
+            message => template_messages.push(to_template_message(
                 message,
                 tool_context,
                 content_format,
                 renders_tool_references,
                 multimodal,
-            )
-        })
-        .collect()
+            )?),
+        }
+    }
+    Ok(template_messages)
+}
+
+/// Whether any text block of an assistant message carries its phase.
+fn has_phased_text(content: &[AssistantContentBlock]) -> bool {
+    content
+        .iter()
+        .any(|block| matches!(block, AssistantContentBlock::Text { phase: Some(_), .. }))
+}
+
+/// Split an assistant message whose text carries phases into runs that each
+/// render as one template message, in the order a Muse template writes a
+/// message: reasoning, text, then calls. A run ends before text of another
+/// phase, before reasoning that follows text or calls, before text that
+/// follows calls, and before calls that follow the answer. Commentary and the
+/// calls after it share a run, as one assistant message holds them in every
+/// template.
+fn phase_runs(content: &[AssistantContentBlock]) -> Vec<&[AssistantContentBlock]> {
+    let mut runs = Vec::new();
+    let mut start = 0;
+    for (index, block) in content.iter().enumerate() {
+        let run = &content[start..index];
+        let has_text = run.iter().any(|block| matches!(block, AssistantContentBlock::Text { .. }));
+        let has_calls = run.iter().any(|block| matches!(block, AssistantContentBlock::ToolCall(_)));
+        let phase = run.iter().find_map(|block| match block {
+            AssistantContentBlock::Text { phase, .. } => *phase,
+            _ => None,
+        });
+        let starts_run = match block {
+            AssistantContentBlock::Text {
+                phase: Some(next), ..
+            } => has_calls || phase.is_some_and(|phase| phase != *next),
+            AssistantContentBlock::Text { phase: None, .. } => false,
+            AssistantContentBlock::Reasoning { .. } => has_text || has_calls,
+            AssistantContentBlock::ToolCall(_) => phase == Some(Phase::FinalAnswer),
+        };
+        if starts_run {
+            runs.push(run);
+            start = index;
+        }
+    }
+    runs.push(&content[start..]);
+    runs
 }
 
 fn to_template_message<'a>(
@@ -457,6 +522,7 @@ fn to_template_message<'a>(
             reasoning_content: None,
             tool_calls: None,
             tool_call_id: None,
+            recipient: None,
         },
         ChatMessage::Developer { content, tools } => TemplateMessage {
             role: "developer",
@@ -466,6 +532,7 @@ fn to_template_message<'a>(
             reasoning_content: None,
             tool_calls: None,
             tool_call_id: None,
+            recipient: None,
         },
         ChatMessage::User { content } => TemplateMessage {
             role: "user",
@@ -475,31 +542,10 @@ fn to_template_message<'a>(
             reasoning_content: None,
             tool_calls: None,
             tool_call_id: None,
+            recipient: None,
         },
         ChatMessage::Assistant { content } => {
-            let reasoning = content.reasoning();
-            let tool_calls = to_template_tool_calls(content);
-            // Each text block is one part of the request's `content`, so the
-            // parts reach the template like any other role's.
-            let text_parts = content
-                .iter()
-                .filter_map(|block| match block {
-                    AssistantContentBlock::Text { text, .. } => Some(ChatContentPart::text(text)),
-                    AssistantContentBlock::Reasoning { .. }
-                    | AssistantContentBlock::ToolCall(_) => None,
-                })
-                .collect();
-            let content =
-                format_content(&ChatContent::Parts(text_parts), content_format, multimodal)?;
-            TemplateMessage {
-                role: "assistant",
-                content,
-                tools: None,
-                reasoning: reasoning.clone(),
-                reasoning_content: reasoning,
-                tool_calls,
-                tool_call_id: None,
-            }
+            to_template_assistant_message(content, None, content_format, multimodal)?
         }
         ChatMessage::ToolResponse {
             content,
@@ -519,6 +565,7 @@ fn to_template_message<'a>(
             reasoning_content: None,
             tool_calls: None,
             tool_call_id: Some(tool_call_id.clone()),
+            recipient: None,
         },
         ChatMessage::Custom { role, content } => TemplateMessage {
             role,
@@ -528,7 +575,39 @@ fn to_template_message<'a>(
             reasoning_content: None,
             tool_calls: None,
             tool_call_id: None,
+            recipient: None,
         },
+    })
+}
+
+/// One assistant template message holding `content`, routed to `recipient`.
+fn to_template_assistant_message(
+    content: &[AssistantContentBlock],
+    recipient: Option<&'static str>,
+    content_format: ChatTemplateContentFormat,
+    multimodal: Option<&MultimodalRenderInfo>,
+) -> Result<TemplateMessage<'static>> {
+    let reasoning = content.reasoning();
+    let tool_calls = to_template_tool_calls(content);
+    // Each text block is one part of the request's `content`, so the parts
+    // reach the template like any other role's.
+    let text_parts = content
+        .iter()
+        .filter_map(|block| match block {
+            AssistantContentBlock::Text { text, .. } => Some(ChatContentPart::text(text)),
+            AssistantContentBlock::Reasoning { .. } | AssistantContentBlock::ToolCall(_) => None,
+        })
+        .collect();
+    let content = format_content(&ChatContent::Parts(text_parts), content_format, multimodal)?;
+    Ok(TemplateMessage {
+        role: "assistant",
+        content,
+        tools: None,
+        reasoning: reasoning.clone(),
+        reasoning_content: reasoning,
+        tool_calls,
+        tool_call_id: None,
+        recipient,
     })
 }
 
@@ -798,7 +877,9 @@ mod tests {
         ChatContentPart, ChatMessage, ChatRequest, ChatRole, ChatTool, ChatToolChoice,
         GenerationPromptMode, ResolvedToolContext,
     };
-    use crate::{AssistantContentBlock, ChatRenderer, Error, ErrorKind, InputAudioFormat, Result};
+    use crate::{
+        AssistantContentBlock, ChatRenderer, Error, ErrorKind, InputAudioFormat, Phase, Result,
+    };
 
     const QWEN3_0_6B_TEMPLATE: &str = include_str!("../../../tests/templates/qwen3.jinja");
     const QWEN3_5_0_8B_TEMPLATE: &str = include_str!("../../../tests/templates/qwen35.jinja");
@@ -863,6 +944,62 @@ mod tests {
         .prompt
         .into_text()
         .map_err(|_| unreachable!("HF renderer should return text prompt"))
+    }
+
+    #[test]
+    fn phased_text_splits_an_assistant_message_into_template_messages() {
+        let template = concat!(
+            "{% for m in messages %}[{{ m.role }}",
+            "{% if m.recipient %} to={{ m.recipient }}{% endif %}",
+            "{% if m.reasoning_content %} reasoning={{ m.reasoning_content }}{% endif %}",
+            "{% for part in m.content %} {{ part.text }}{% endfor %}",
+            "{% for call in m.tool_calls or [] %} call={{ call.function.name }}{% endfor %}",
+            "]{% endfor %}",
+        );
+        let reasoning = |text: &str| AssistantContentBlock::Reasoning {
+            text: text.to_string(),
+        };
+        let text = |text: &str, phase| AssistantContentBlock::Text {
+            text: text.to_string(),
+            phase,
+        };
+        let call = || {
+            AssistantContentBlock::ToolCall(crate::AssistantToolCall {
+                id: "call_0".to_string(),
+                name: "f".to_string(),
+                arguments: "{}".to_string(),
+            })
+        };
+        let render_blocks = |blocks| {
+            render(
+                Some(template),
+                &sample_request(vec![ChatMessage::assistant_blocks(blocks)]),
+            )
+            .unwrap()
+        };
+        expect![[r#"
+            [
+                "[assistant to=commentary reasoning=A. Checking. call=f][assistant reasoning=B. Done.]",
+                "[assistant reasoning=A. Checking. Done. call=f]",
+            ]
+        "#]].assert_debug_eq(&[
+            // Commentary keeps its calls; reasoning after them and the answer
+            // start messages of their own.
+            render_blocks(vec![
+                reasoning("A."),
+                text("Checking.", Some(Phase::Commentary)),
+                call(),
+                reasoning("B."),
+                text("Done.", Some(Phase::FinalAnswer)),
+            ]),
+            // Without a phase, the message renders as one.
+            render_blocks(vec![
+                reasoning("A."),
+                text("Checking.", None),
+                call(),
+                text("Done.", None),
+            ]),
+        ]);
     }
 
     #[test]

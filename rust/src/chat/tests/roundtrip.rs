@@ -528,7 +528,7 @@ impl RoundtripCase {
     }
 
     /// Muse Glimmer shares the Muse Spark output format and unified parser,
-    /// with its own chat template.
+    /// with its own chat template, which has no `commentary` recipient.
     fn muse_glimmer() -> Self {
         Self {
             model_id: "meta-models/Muse-Glimmer-30B",
@@ -542,6 +542,23 @@ impl RoundtripCase {
             sort_json_keys: false,
             // The Muse parser builds no tool grammar, so `auto` with a schema
             // is refused.
+            with_schema: &[ToolCallMixVariant::NoneSchema],
+        }
+    }
+
+    /// Muse Glimmer 1.5 writes the Muse Spark template's messages, including
+    /// `commentary`, with its own chat template.
+    fn muse_glimmer_15() -> Self {
+        Self {
+            model_id: "meta-models/Muse-Glimmer-1.5-30B",
+            assistant_stop_suffix: "<|eot|>",
+            tool_call_parser: ParserSelection::Explicit("muse_glimmer".to_owned()),
+            reasoning_parser: ParserSelection::Explicit("muse_glimmer".to_owned()),
+            // The template has no thinking switch; `reasoning_effort` only
+            // tunes the strength hint.
+            thinking_behavior: ThinkingBehavior::Always { value: true },
+            json_style: JsonStyle::Spaced,
+            sort_json_keys: false,
             with_schema: &[ToolCallMixVariant::NoneSchema],
         }
     }
@@ -758,8 +775,9 @@ roundtrip_tests! {
     // and exercises both stages of the tokenizer-derived unified parser.
     hy_v3 => [tool_call_mix],
     hy_v4 => [reasoning_and_content, tool_call_mix],
-    muse_spark => [reasoning_and_content, tool_call_mix],
-    muse_glimmer => [reasoning_and_content], // Glimmer drops content on tool-call turns in history
+    muse_spark => [reasoning_and_content, tool_call_mix, phased_answer],
+    muse_glimmer => [reasoning_and_content, phased_answer], // Glimmer drops content on tool-call turns in history
+    muse_glimmer_15 => [reasoning_and_content, phased_answer],
     // Harmony strips reasoning in history if there's no tool call.
     gpt_oss => [tool_call_mix, phased_commentary],
     inkling => [reasoning_and_content, tool_call_mix],
@@ -874,6 +892,47 @@ async fn run_roundtrip_phased_commentary(
         result.parsed_message
     );
     assert_eq!(tool_calls[0].arguments, r#"{"location":"Shanghai"}"#);
+    assert_eq!(
+        result.rerendered_closed_completion,
+        result.closed_completion
+    );
+    Ok(())
+}
+
+/// Run the fixed fixture of reasoning, commentary, then the answer, labeled by
+/// phase, for a format whose message headers name them.
+async fn run_roundtrip_phased_answer(
+    case: &RoundtripCase,
+    backends: &vllm_chat::LoadedModelBackends,
+) -> Result<()> {
+    let mut request = roundtrip_request(
+        "roundtrip-phased-answer",
+        vec![ChatMessage::text(
+            ChatRole::User,
+            "Is it sunny in Shanghai?",
+        )],
+        Vec::new(),
+        None,
+        Some(true),
+        case.thinking_behavior,
+    );
+    request.label_commentary = true;
+    let text = |text: &str, phase| AssistantContentBlock::Text {
+        text: text.to_string(),
+        phase: Some(phase),
+    };
+    let assistant = AssistantMessage {
+        content: vec![
+            AssistantContentBlock::Reasoning {
+                text: "Need a short answer.".to_string(),
+            },
+            text("Let me look outside.", Phase::Commentary),
+            text("Yes, it is sunny.", Phase::FinalAnswer),
+        ],
+    };
+    let result = run_roundtrip(case, backends, &request, assistant.clone()).await?;
+
+    assert_eq!(result.parsed_message.content, assistant.content);
     assert_eq!(
         result.rerendered_closed_completion,
         result.closed_completion

@@ -374,6 +374,7 @@ pub(super) fn probe_message(
         reasoning_content: None,
         tool_calls: None,
         tool_call_id: None,
+        recipient: None,
     }
 }
 
